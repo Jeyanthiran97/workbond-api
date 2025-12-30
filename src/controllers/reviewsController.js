@@ -1,0 +1,344 @@
+import Review from "../models/Review.js";
+import Customer from "../models/Customer.js";
+import Provider from "../models/Provider.js";
+import Service from "../models/Service.js";
+import { queryHelper } from "../utils/queryHelper.js";
+
+// GET /api/reviews - Get all reviews
+// Supports search, filter, sort, and pagination
+// Filters: provider_id, customer_id, rating, service_id (via provider skills)
+export const getAllReviews = async (req, res, next) => {
+  try {
+    const { service_id, service_name } = req.query;
+    let defaultFilters = {};
+
+    // If filtering by service, find providers offering that service
+    if (service_id || service_name) {
+      let service = null;
+      if (service_id) {
+        service = await Service.findById(service_id);
+      } else if (service_name) {
+        service = await Service.findOne({
+          name: { $regex: new RegExp(service_name, "i") },
+        });
+      }
+
+      if (service) {
+        // Find providers with this service in their skills
+        const skillRegex = new RegExp(service.name, "i");
+        const providers = await Provider.find({
+          skills: skillRegex, // Match any skill in the array
+          isApproved: true,
+        }).select("_id");
+
+        const providerIds = providers.map((p) => p._id);
+        if (providerIds.length > 0) {
+          defaultFilters.provider_id = { $in: providerIds };
+        } else {
+          // No providers found for this service, return empty result
+          defaultFilters.provider_id = { $in: [] };
+        }
+      }
+    }
+
+    // Remove service filters from query params before passing to queryHelper
+    const queryParams = { ...req.query };
+    delete queryParams.service_id;
+    delete queryParams.service_name;
+
+    const { data, pagination } = await queryHelper(
+      Review,
+      queryParams,
+      ["comment"], // Search fields
+      {
+        defaultFilters,
+        populate: [
+          { path: "customer_id", select: "name email" },
+          { path: "provider_id", select: "name skills" },
+        ],
+      }
+    );
+
+    // For public routes, anonymize provider data
+    const isPublic = !req.user || req.user.role !== "customer";
+    const reviews = isPublic
+      ? data.map((review) => {
+          const reviewObj = review.toObject();
+          // Remove sensitive provider data for public view
+          if (reviewObj.provider_id) {
+            reviewObj.provider_id = {
+              _id: reviewObj.provider_id._id,
+              name: reviewObj.provider_id.name,
+              skills: reviewObj.provider_id.skills,
+            };
+          }
+          // Remove customer email for public view
+          if (reviewObj.customer_id) {
+            reviewObj.customer_id = {
+              _id: reviewObj.customer_id._id,
+              name: reviewObj.customer_id.name,
+            };
+          }
+          return reviewObj;
+        })
+      : data;
+
+    return res.status(200).json({
+      success: true,
+      data: reviews,
+      pagination,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// GET /api/reviews/:id - Get review by ID
+export const getReviewById = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+
+    const review = await Review.findById(id)
+      .populate("customer_id", "name email")
+      .populate("provider_id", "name skills");
+
+    if (!review) {
+      return res.status(404).json({
+        success: false,
+        statusCode: 404,
+        message: "Review not found",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      statusCode: 200,
+      data: {
+        review,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// POST /api/reviews - Create review (customer or provider)
+export const createReview = async (req, res, next) => {
+  try {
+    const { provider_id, customer_id, rating, comment } = req.body;
+    let finalProviderId = provider_id;
+    let finalCustomerId = customer_id;
+
+    // Determine IDs based on user role
+    if (req.user.role === "customer") {
+      if (!provider_id) {
+        return res.status(400).json({
+          success: false,
+          statusCode: 400,
+          message: "Provider ID is required",
+          errors: [
+            { field: "provider_id", message: "Provider ID is required" },
+          ],
+        });
+      }
+      finalCustomerId = req.user.id; 
+    } else if (req.user.role === "provider") {
+      if (!customer_id) {
+        return res.status(400).json({
+          success: false,
+          statusCode: 400,
+          message: "Customer ID is required",
+          errors: [
+            { field: "customer_id", message: "Customer ID is required" },
+          ],
+        });
+      }
+      finalProviderId = req.user.id; 
+    }
+
+    if (!rating) {
+      return res.status(400).json({
+        success: false,
+        statusCode: 400,
+        message: "Rating is required",
+        errors: [{ field: "rating", message: "Rating is required" }],
+      });
+    }
+
+    if (!comment) {
+      return res.status(400).json({
+        success: false,
+        statusCode: 400,
+        message: "Comment is required",
+        errors: [{ field: "comment", message: "Comment is required" }],
+      });
+    }
+
+    // Verify provider and customer exist
+    const provider = await Provider.findById(finalProviderId);
+    if (!provider) {
+      return res.status(404).json({
+        success: false,
+        statusCode: 404,
+        message: "Provider not found",
+      });
+    }
+
+    const customer = await Customer.findById(finalCustomerId);
+    if (!customer) {
+      return res.status(404).json({
+        success: false,
+        statusCode: 404,
+        message: "Customer not found",
+      });
+    }
+
+    const review = new Review({
+      provider_id: finalProviderId,
+      customer_id: finalCustomerId,
+      rating,
+      comment,
+    });
+
+    await review.save();
+
+    const populatedReview = await Review.findById(review._id)
+      .populate("customer_id", "name email")
+      .populate("provider_id", "name skills");
+
+    return res.status(201).json({
+      success: true,
+      statusCode: 201,
+      message: "Review created successfully",
+      data: {
+        review: populatedReview,
+      },
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      const field = Object.keys(error.keyPattern)[0];
+      return res.status(400).json({
+        success: false,
+        statusCode: 400,
+        message: `Duplicate key error: ${field} already exists`,
+        errors: [{ field, message: "already exists" }],
+      });
+    }
+    next(error);
+  }
+};
+
+// PUT /api/reviews/:id - Update review
+export const updateReview = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { rating, comment } = req.body;
+
+    const review = await Review.findById(id);
+
+    if (!review) {
+      return res.status(404).json({
+        success: false,
+        statusCode: 404,
+        message: "Review not found",
+      });
+    }
+
+    // Check if user is the author or admin
+    if (req.user.role !== "admin") {
+      if (
+        req.user.role === "customer" &&
+        review.customer_id.toString() !== req.user.id
+      ) {
+        return res.status(403).json({
+          success: false,
+          statusCode: 403,
+          message: "You can only update your own reviews",
+        });
+      }
+
+      if (
+        req.user.role === "provider" &&
+        review.provider_id.toString() !== req.user.id
+      ) {
+        return res.status(403).json({
+          success: false,
+          statusCode: 403,
+          message: "You can only update your own reviews",
+        });
+      }
+    }
+
+    if (rating) review.rating = rating;
+    if (comment) review.comment = comment;
+
+    await review.save();
+
+    const populatedReview = await Review.findById(review._id)
+      .populate("customer_id", "name email")
+      .populate("provider_id", "name skills");
+
+    return res.status(200).json({
+      success: true,
+      statusCode: 200,
+      message: "Review updated successfully",
+      data: {
+        review: populatedReview,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// DELETE /api/reviews/:id - Delete review
+export const deleteReview = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+
+    const review = await Review.findById(id);
+
+    if (!review) {
+      return res.status(404).json({
+        success: false,
+        statusCode: 404,
+        message: "Review not found",
+      });
+    }
+
+    // Check if user is the author or admin
+    if (req.user.role !== "admin") {
+      if (
+        req.user.role === "customer" &&
+        review.customer_id.toString() !== req.user.id
+      ) {
+        return res.status(403).json({
+          success: false,
+          statusCode: 403,
+          message: "You can only delete your own reviews",
+        });
+      }
+
+      if (
+        req.user.role === "provider" &&
+        review.provider_id.toString() !== req.user.id
+      ) {
+        return res.status(403).json({
+          success: false,
+          statusCode: 403,
+          message: "You can only delete your own reviews",
+        });
+      }
+    }
+
+    await Review.findByIdAndDelete(id);
+
+    return res.status(200).json({
+      success: true,
+      statusCode: 200,
+      message: "Review deleted successfully",
+    });
+  } catch (error) {
+    next(error);
+  }
+};
